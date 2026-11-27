@@ -36,6 +36,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
 // Tests that protocol versions and modes of operations are matched up properly.
@@ -296,7 +297,21 @@ func testGetBlockBodies(t *testing.T, protocol int) {
 		}
 		// Send the hash request and verify the response
 		p2p.Send(peer.app, 0x05, hashes)
-		if err := p2p.ExpectMsg(peer.app, 0x06, bodies); err != nil {
+		// The handler responds with []rlp.RawValue (the raw Body RLP from the database),
+		// not []*blockBody. Build the expected raw values for comparison.
+		expected := make([]rlp.RawValue, 0, len(bodies))
+		for _, body := range bodies {
+			data, err := rlp.EncodeToBytes(&types.Body{
+				Transactions:   body.Transactions,
+				Uncles:         body.Uncles,
+				InclusionLists: body.InclusionLists,
+			})
+			if err != nil {
+				t.Fatalf("test %d: failed to encode expected body: %v", i, err)
+			}
+			expected = append(expected, data)
+		}
+		if err := p2p.ExpectMsg(peer.app, 0x06, expected); err != nil {
 			t.Errorf("test %d: bodies mismatch: %v", i, err)
 		}
 	}

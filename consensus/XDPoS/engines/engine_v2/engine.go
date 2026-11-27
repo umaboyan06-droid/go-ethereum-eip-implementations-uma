@@ -63,14 +63,28 @@ type XDPoS_v2 struct {
 
 	timeoutPool           *utils.Pool
 	votePool              *utils.Pool
+	voteWithILPool        *utils.Pool // FOCIL: separate pool for VoteWithIL (Phase D groundwork)
+	ilPool                *utils.Pool // FOCIL: pool for SignedInclusionList (Phase D groundwork)
 	currentRound          types.Round
 	highestSelfMinedRound types.Round
 	highestVotedRound     types.Round
 	highestQuorumCert     *types.QuorumCert
+	// FOCIL: preserve full QuorumCertWithIL when available (backward-compatible, nil for v2 blocks)
+	highestQuorumCertWithIL *types.QuorumCertWithIL
 	// lockQuorumCert in XDPoS Consensus 2.0, used in voting rule
 	lockQuorumCert     *types.QuorumCert
+	// FOCIL: preserve full QuorumCertWithIL for lock QC when available
+	lockQuorumCertWithIL *types.QuorumCertWithIL
 	highestTimeoutCert *types.TimeoutCert
 	highestCommitBlock *types.BlockInfo
+
+	// FOCIL: current round's collected inclusion lists (Phase D groundwork)
+	currentRoundILs map[common.Hash]*types.SignedInclusionList
+
+	// FOCIL: cross-type equivocation protection (Phase D)
+	// Tracks which signer has voted for which round and block hash
+	roundVotes map[types.Round]map[common.Address]map[common.Hash]bool // round -> signer -> blockHash -> hasVoted
+	roundVoteWithILs map[types.Round]map[common.Address][]*types.VoteWithIL // round -> signer -> list of VoteWithILs for equivocation detection
 
 	latestReward         map[string]interface{}
 	latestRewardBlocknum uint64
@@ -103,6 +117,8 @@ func New(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh chan i
 
 	timeoutPool := utils.NewPool()
 	votePool := utils.NewPool()
+	voteWithILPool := utils.NewPool()
+	ilPool := utils.NewPool()
 	engine := &XDPoS_v2{
 		chainConfig: chainConfig,
 
@@ -122,8 +138,13 @@ func New(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh chan i
 
 		round2epochBlockInfo: lru.NewCache[types.Round, *types.BlockInfo](utils.InMemoryRound2Epochs),
 
-		timeoutPool: timeoutPool,
-		votePool:    votePool,
+		timeoutPool:     timeoutPool,
+		votePool:        votePool,
+		voteWithILPool:  voteWithILPool,
+		ilPool:          ilPool,
+		currentRoundILs: make(map[common.Hash]*types.SignedInclusionList),
+		roundVotes:      make(map[types.Round]map[common.Address]map[common.Hash]bool),
+		roundVoteWithILs: make(map[types.Round]map[common.Address][]*types.VoteWithIL),
 
 		highestSelfMinedRound: types.Round(0),
 
@@ -1327,4 +1348,223 @@ func deepCloneJSON(original map[string]interface{}) (map[string]interface{}, err
 
 func (x *XDPoS_v2) Config(r uint64) *params.V2Config {
 	return x.config.V2.Config(r)
+}
+
+/*
+FOCIL (EIP-7805) message handlers — Phase C groundwork.
+These are stubs that will be fully implemented in Phase D.
+*/
+
+// VerifyInclusionListMessage verifies a SignedInclusionList message from a peer.
+// Phase C groundwork: basic round and signature verification.
+// Phase D will add committee membership and equivocation checks.
+func (x *XDPoS_v2) VerifyInclusionListMessage(chain consensus.ChainReader, il *types.SignedInclusionList) (bool, error) {
+	if il.Message.Round < x.currentRound {
+		log.Debug("[VerifyInclusionListMessage] Disqualified IL message as the proposed round does not match currentRound", "ilHash", il.Hash(), "ilRound", il.Message.Round, "currentRound", x.currentRound)
+		return false, nil
+	}
+
+	// Look up parent block to determine epoch context for committee
+	parentHeader := chain.GetHeaderByHash(il.Message.ParentHash)
+	if parentHeader == nil {
+		log.Debug("[VerifyInclusionListMessage] Parent block not found, deferring IL", "parentHash", il.Message.ParentHash.Hex(), "ilHash", il.Hash())
+		return false, &utils.ErrIncomingMessageBlockNotFound{
+			Type:                "InclusionList",
+			IncomingBlockHash:   il.Message.ParentHash,
+			IncomingBlockNumber: nil,
+			Err:                 fmt.Errorf("parent block not found"),
+		}
+	}
+
+	snapshot, err := x.getSnapshot(chain, parentHeader.Number.Uint64(), false)
+	if err != nil {
+		log.Error("[VerifyInclusionListMessage] fail to get snapshot for an IL message", "round", il.Message.Round, "parentNumber", parentHeader.Number.Uint64(), "ilHash", il.Hash(), "error", err.Error())
+		return false, err
+	}
+	if len(snapshot.NextEpochCandidates) == 0 {
+		log.Error("[VerifyInclusionListMessage] cannot find NextEpochCandidates from snapshot", "parentNumber", parentHeader.Number.Uint64())
+		return false, errors.New("empty master node lists from snapshot")
+	}
+
+	verified, signer, err := x.verifyMsgSignature(types.InclusionListSigHash(&types.InclusionListForSign{
+		Transactions: il.Message.Transactions,
+		Round:        il.Message.Round,
+		ParentHash:   il.Message.ParentHash,
+		Masternode:   il.Message.Masternode,
+	}), il.Signature, snapshot.NextEpochCandidates)
+	if err != nil {
+		log.Warn("[VerifyInclusionListMessage] Error while verifying IL message", "ilHash", il.Hash(), "error", err.Error())
+		return false, err
+	}
+	il.SetSigner(signer)
+
+	return verified, nil
+}
+
+// InclusionListHandler processes a verified SignedInclusionList message.
+// Phase D: Adds IL pool management and per-round tracking.
+func (x *XDPoS_v2) InclusionListHandler(chain consensus.ChainReader, il *types.SignedInclusionList) error {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	// Add to IL pool
+	numItems, _ := x.ilPool.Add(il)
+
+	// Track per-round ILs for aggregation
+	if x.currentRoundILs == nil {
+		x.currentRoundILs = make(map[common.Hash]*types.SignedInclusionList)
+	}
+	x.currentRoundILs[il.Hash()] = il
+
+	log.Debug("[InclusionListHandler] Received inclusion list", "hash", il.Hash(), "round", il.Message.Round, "signer", il.GetSigner().Hex(), "poolSize", numItems, "roundILs", len(x.currentRoundILs))
+
+	return nil
+}
+
+// AggregateILsForRound aggregates all valid ILs for a given round and computes the summary hash.
+// This is called when forming a proposal or verifying a proposal's IL commitment.
+// Phase D: Now with full committee verification.
+func (x *XDPoS_v2) AggregateILsForRound(chain consensus.ChainReader, round types.Round, parentHash common.Hash) (common.Hash, []*types.SignedInclusionList, error) {
+	x.lock.RLock()
+	defer x.lock.RUnlock()
+
+	if len(x.currentRoundILs) == 0 {
+		// No ILs for this round — return empty summary
+		return types.ILSummaryHashV2(round, parentHash, nil), nil, nil
+	}
+
+	// Get the IL committee for this round
+	committee, err := x.getILCommittee(chain, round, parentHash)
+	if err != nil {
+		log.Error("[AggregateILsForRound] Error getting IL committee", "round", round, "parentHash", parentHash.Hex(), "error", err)
+		return common.Hash{}, nil, err
+	}
+
+	// Collect all ILs for this round
+	ils := make([]*types.SignedInclusionList, 0, len(x.currentRoundILs))
+	for _, il := range x.currentRoundILs {
+		if il.Message.Round == round {
+			ils = append(ils, il)
+		}
+	}
+
+	if len(ils) == 0 {
+		return types.ILSummaryHashV2(round, parentHash, nil), nil, nil
+	}
+
+	// Compute summary hash using the authenticated version with committee verification
+	summaryHash, rejectedSigners, err := types.AuthenticatedILSummaryHashV2(round, parentHash, committee, ils)
+	if err != nil {
+		log.Error("[AggregateILsForRound] Error computing authenticated IL summary", "round", round, "error", err)
+		return common.Hash{}, nil, err
+	}
+
+	if len(rejectedSigners) > 0 {
+		log.Warn("[AggregateILsForRound] Rejected IL signers", "round", round, "rejected", len(rejectedSigners))
+	}
+
+	return summaryHash, ils, nil
+}
+
+// getILCommittee computes the IL committee for a given round.
+// Phase D: Uses deterministic committee selection with chain context.
+func (x *XDPoS_v2) getILCommittee(chain consensus.ChainReader, round types.Round, parentHash common.Hash) ([]common.Address, error) {
+	// Get parent header
+	parentHeader := chain.GetHeaderByHash(parentHash)
+	if parentHeader == nil {
+		return nil, fmt.Errorf("parent block not found: %s", parentHash.Hex())
+	}
+
+	// Get grandparent header for seed computation
+	grandParentHeader := chain.GetHeaderByHash(parentHeader.ParentHash)
+	if grandParentHeader == nil {
+		return nil, fmt.Errorf("grandparent block not found: %s", parentHeader.ParentHash.Hex())
+	}
+
+	// Get chain ID from config
+	chainID := x.chainConfig.ChainID
+	if chainID == nil {
+		return nil, errors.New("chain ID not configured")
+	}
+
+	// Get validator set from snapshot
+	snapshot, err := x.getSnapshot(chain, parentHeader.Number.Uint64(), false)
+	if err != nil {
+		return nil, fmt.Errorf("error getting snapshot: %w", err)
+	}
+	if len(snapshot.NextEpochCandidates) == 0 {
+		return nil, errors.New("empty validator set from snapshot")
+	}
+
+	// Compute epoch from parent header
+	epoch := x.config.V2.SwitchEpoch + parentHeader.Number.Uint64()/x.config.Epoch
+
+	// Compute committee using deterministic selection
+	committee, err := GetILCommittee(round, snapshot.NextEpochCandidates, 0, chainID, epoch, parentHeader, grandParentHeader, nil)
+	if err != nil {
+		return nil, fmt.Errorf("error computing IL committee: %w", err)
+	}
+
+	return committee, nil
+}
+
+// VerifyVoteWithILMessage verifies a VoteWithIL message from a peer.
+// Phase C groundwork: basic round and signature verification.
+// Phase D will add IL summary hash validation and equivocation detection.
+func (x *XDPoS_v2) VerifyVoteWithILMessage(chain consensus.ChainReader, vote *types.VoteWithIL) (bool, error) {
+	if vote.ProposedBlockInfo.Round < x.currentRound {
+		log.Debug("[VerifyVoteWithILMessage] Disqualified VoteWithIL message as the proposed round does not match currentRound", "voteHash", vote.Hash(), "voteProposedBlockInfoRound", vote.ProposedBlockInfo.Round, "currentRound", x.currentRound)
+		return false, nil
+	}
+
+	snapshot, err := x.getSnapshot(chain, vote.GapNumber, true)
+	if err != nil {
+		log.Error("[VerifyVoteWithILMessage] fail to get snapshot for a VoteWithIL message", "blockNum", vote.ProposedBlockInfo.Number, "blockHash", vote.ProposedBlockInfo.Hash, "voteHash", vote.Hash(), "error", err.Error())
+		return false, err
+	}
+	if len(snapshot.NextEpochCandidates) == 0 {
+		log.Error("[VerifyVoteWithILMessage] cannot find NextEpochCandidates from snapshot", "gapNumber", vote.GapNumber)
+		return false, errors.New("empty master node lists from snapshot")
+	}
+
+	verified, signer, err := x.verifyMsgSignature(types.VoteWithILSigHash(&types.VoteWithILForSign{
+		ProposedBlockInfo: vote.ProposedBlockInfo,
+		GapNumber:         vote.GapNumber,
+		ILSummaryHash:     vote.ILSummaryHash,
+	}), vote.Signature, snapshot.NextEpochCandidates)
+	if err != nil {
+		log.Warn("[VerifyVoteWithILMessage] Error while verifying VoteWithIL message", "voteHash", vote.Hash(), "error", err.Error())
+		return false, err
+	}
+	vote.SetSigner(signer)
+
+	return verified, nil
+}
+
+// VoteWithILHandler processes a verified VoteWithIL message.
+// Phase D: Delegates to voteWithILHandler for full quorum path.
+func (x *XDPoS_v2) VoteWithILHandler(chain consensus.ChainReader, vote *types.VoteWithIL) error {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	return x.voteWithILHandler(chain, vote)
+}
+
+// checkCrossTypeEquivocation checks if a signer has already voted (Vote or VoteWithIL) for a different block in the same round.
+func (x *XDPoS_v2) checkCrossTypeEquivocation(round types.Round, signer common.Address, blockHash common.Hash) error {
+	if x.roundVotes[round] == nil {
+		return nil // No votes yet for this round
+	}
+	if signerVotes, exists := x.roundVotes[round][signer]; exists {
+		if len(signerVotes) > 0 {
+			// Check if voted for different block
+			for existingBlockHash := range signerVotes {
+				if existingBlockHash != blockHash {
+					log.Warn("[checkCrossTypeEquivocation] Equivocation detected", "signer", signer.Hex(), "round", round, "existingBlock", existingBlockHash.Hex(), "newBlock", blockHash.Hex())
+					return fmt.Errorf("equivocation: signer %s already voted for block %s in round %d", signer.Hex(), existingBlockHash.Hex(), round)
+				}
+			}
+		}
+	}
+	return nil
 }

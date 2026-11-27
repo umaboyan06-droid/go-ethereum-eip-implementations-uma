@@ -37,14 +37,16 @@ var (
 )
 
 const (
-	maxKnownTxs        = 32768  // Maximum transactions hashes to keep in the known list (prevent DOS)
-	maxKnownOrderTxs   = 32768  // Maximum transactions hashes to keep in the known list (prevent DOS)
-	maxKnownLendingTxs = 32768  // Maximum transactions hashes to keep in the known list (prevent DOS)
-	maxKnownBlocks     = 1024   // Maximum block hashes to keep in the known list (prevent DOS)
-	maxKnownVote       = 131072 // Maximum transactions hashes to keep in the known list (prevent DOS)
-	maxKnownTimeout    = 131072 // Maximum transactions hashes to keep in the known list (prevent DOS)
-	maxKnownSyncInfo   = 131072 // Maximum transactions hashes to keep in the known list (prevent DOS)
-	handshakeTimeout   = 5 * time.Second
+	maxKnownTxs            = 32768  // Maximum transactions hashes to keep in the known list (prevent DOS)
+	maxKnownOrderTxs       = 32768  // Maximum transactions hashes to keep in the known list (prevent DOS)
+	maxKnownLendingTxs     = 32768  // Maximum transactions hashes to keep in the known list (prevent DOS)
+	maxKnownBlocks         = 1024   // Maximum block hashes to keep in the known list (prevent DOS)
+	maxKnownVote           = 131072 // Maximum transactions hashes to keep in the known list (prevent DOS)
+	maxKnownTimeout        = 131072 // Maximum transactions hashes to keep in the known list (prevent DOS)
+	maxKnownSyncInfo       = 131072 // Maximum transactions hashes to keep in the known list (prevent DOS)
+	maxKnownInclusionLists = 131072 // Maximum inclusion list hashes to keep in the known list (prevent DOS)
+	maxKnownVoteWithILs    = 131072 // Maximum VoteWithIL hashes to keep in the known list (prevent DOS)
+	handshakeTimeout       = 5 * time.Second
 )
 
 // PeerInfo represents a short summary of the Ethereum sub-protocol metadata known
@@ -69,6 +71,10 @@ type peer struct {
 	td   *big.Int
 	lock sync.RWMutex
 
+	// FOCIL capability tracking
+	capabilities uint32 // Bitmap of peer capabilities (CapabilityFOCIL bit)
+	focilEnabled bool   // Whether FOCIL messages can be sent to this peer
+
 	knownTxs    mapset.Set[common.Hash] // Set of transaction hashes known to be known by this peer
 	knownBlocks mapset.Set[common.Hash] // Set of block hashes known to be known by this peer
 
@@ -78,6 +84,10 @@ type peer struct {
 	knownVote     mapset.Set[common.Hash] // Set of BFT Vote known to be known by this peer
 	knownTimeout  mapset.Set[common.Hash] // Set of BFT timeout known to be known by this peer
 	knownSyncInfo mapset.Set[common.Hash] // Set of BFT Sync Info known to be known by this peer
+
+	// FOCIL (EIP-7805) known sets
+	knownInclusionLists mapset.Set[common.Hash] // Set of inclusion list hashes known by this peer
+	knownVoteWithILs    mapset.Set[common.Hash] // Set of VoteWithIL hashes known by this peer
 }
 
 func newPeer(version int, p *p2p.Peer, rw p2p.MsgReadWriter) *peer {
@@ -96,6 +106,9 @@ func newPeer(version int, p *p2p.Peer, rw p2p.MsgReadWriter) *peer {
 		knownVote:     mapset.NewSet[common.Hash](),
 		knownTimeout:  mapset.NewSet[common.Hash](),
 		knownSyncInfo: mapset.NewSet[common.Hash](),
+
+		knownInclusionLists: mapset.NewSet[common.Hash](),
+		knownVoteWithILs:    mapset.NewSet[common.Hash](),
 	}
 }
 
@@ -108,6 +121,21 @@ func (p *peer) Info() *PeerInfo {
 		Difficulty: td,
 		Head:       hash.Hex(),
 	}
+}
+
+// SupportsFOCIL returns true if the peer has advertised FOCIL capability.
+func (p *peer) SupportsFOCIL() bool {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	return p.focilEnabled
+}
+
+// SetCapabilities sets the peer's capabilities from the handshake.
+func (p *peer) SetCapabilities(caps uint32) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.capabilities = caps
+	p.focilEnabled = (caps & CapabilityFOCIL) != 0
 }
 
 // Head retrieves a copy of the current head hash and total difficulty of the
@@ -197,6 +225,24 @@ func (p *peer) MarkSyncInfo(hash common.Hash) {
 		p.knownSyncInfo.Pop()
 	}
 	p.knownSyncInfo.Add(hash)
+}
+
+// MarkInclusionList marks an inclusion list as known for the peer, ensuring that it
+// will never be propagated to this particular peer.
+func (p *peer) MarkInclusionList(hash common.Hash) {
+	for p.knownInclusionLists.Cardinality() >= maxKnownInclusionLists {
+		p.knownInclusionLists.Pop()
+	}
+	p.knownInclusionLists.Add(hash)
+}
+
+// MarkVoteWithIL marks a VoteWithIL as known for the peer, ensuring that it
+// will never be propagated to this particular peer.
+func (p *peer) MarkVoteWithIL(hash common.Hash) {
+	for p.knownVoteWithILs.Cardinality() >= maxKnownVoteWithILs {
+		p.knownVoteWithILs.Pop()
+	}
+	p.knownVoteWithILs.Add(hash)
 }
 
 // SendTransactions sends transactions to the peer and includes the hashes
@@ -366,6 +412,32 @@ func (p *peer) SendSyncInfo(syncInfo *types.SyncInfo) error {
 	}
 }
 
+// SendInclusionList sends an InclusionList message to the peer.
+// Returns error if peer does not support FOCIL.
+func (p *peer) SendInclusionList(il *types.SignedInclusionList) error {
+	if !p.SupportsFOCIL() {
+		return fmt.Errorf("peer %s does not support FOCIL", p.id)
+	}
+	for p.knownInclusionLists.Cardinality() >= maxKnownInclusionLists {
+		p.knownInclusionLists.Pop()
+	}
+	p.knownInclusionLists.Add(il.Hash())
+	return p2p.Send(p.rw, InclusionListMsg, il)
+}
+
+// SendVoteWithIL sends a VoteWithIL message to the peer.
+// Returns error if peer does not support FOCIL.
+func (p *peer) SendVoteWithIL(vote *types.VoteWithIL) error {
+	if !p.SupportsFOCIL() {
+		return fmt.Errorf("peer %s does not support FOCIL", p.id)
+	}
+	for p.knownVoteWithILs.Cardinality() >= maxKnownVoteWithILs {
+		p.knownVoteWithILs.Pop()
+	}
+	p.knownVoteWithILs.Add(vote.Hash())
+	return p2p.Send(p.rw, VoteWithILMsg, vote)
+}
+
 /*
 func (p *peer) AsyncSendSyncInfo() {
 
@@ -439,12 +511,16 @@ func (p *peer) RequestReceipts(hashes []common.Hash) error {
 
 // Handshake executes the eth protocol handshake, negotiating version number,
 // network IDs, difficulties, head and genesis blocks.
-func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis common.Hash) error {
+// FOCIL capability is negotiated fork-aware: the wire protocol version (xdpos3=101)
+// indicates the peer supports FOCIL message framing, but actual use requires both
+// sides to be past the FOCIL fork activation block.
+func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis common.Hash, ourCapabilities uint32) error {
 	// Send out own handshake in a new thread
 	errc := make(chan error, 2)
 	var status statusData // safe to read after two values have been received from errc
 
 	go func() {
+		// Send 5-field statusData for legacy compatibility
 		errc <- p2p.Send(p.rw, StatusMsg, &statusData{
 			ProtocolVersion: uint32(p.version),
 			NetworkId:       network,
@@ -468,7 +544,20 @@ func (p *peer) Handshake(network uint64, td *big.Int, head common.Hash, genesis 
 			return p2p.DiscReadTimeout
 		}
 	}
+
+	// Restore head and TD from handshake status
 	p.td, p.head = status.TD, status.CurrentBlock
+
+	// Negotiate FOCIL capability:
+	// - Remote peer must have negotiated xdpos3 (101) to support FOCIL wire format.
+	// - Local node must be past the FOCIL fork activation block (ourCapabilities).
+	// Effective capability is the intersection: both sides must support it.
+	var remoteCapabilities uint32
+	if p.version == xdpos3 {
+		remoteCapabilities |= CapabilityFOCIL
+	}
+	p.SetCapabilities(ourCapabilities & remoteCapabilities)
+
 	return nil
 }
 
@@ -671,6 +760,39 @@ func (ps *peerSet) LendingPeersWithoutTx(hash common.Hash) []*peer {
 	list := make([]*peer, 0, len(ps.peers))
 	for _, p := range ps.peers {
 		if !p.knownLendingTxs.Contains(hash) {
+			list = append(list, p)
+		}
+	}
+	return list
+}
+
+// PeersWithoutInclusionList retrieves a list of peers that do not have a given inclusion list
+// in their set of known hashes.
+func (ps *peerSet) PeersWithoutInclusionList(hash common.Hash) []*peer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*peer, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if !p.knownInclusionLists.Contains(hash) {
+			list = append(list, p)
+		}
+	}
+	return list
+}
+
+// PeersWithoutVoteWithIL retrieves a list of peers that do not have a given VoteWithIL
+// in their set of known hashes and support FOCIL.
+func (ps *peerSet) PeersWithoutVoteWithIL(hash common.Hash) []*peer {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*peer, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if !p.SupportsFOCIL() {
+			continue
+		}
+		if !p.knownVoteWithILs.Contains(hash) {
 			list = append(list, p)
 		}
 	}

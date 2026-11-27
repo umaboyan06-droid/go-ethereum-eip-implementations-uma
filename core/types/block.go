@@ -177,8 +177,9 @@ func (h *Header) EmptyReceipts() bool {
 // Body is a simple (mutable, non-safe) data container for storing and moving
 // a block's data contents (transactions and uncles) together.
 type Body struct {
-	Transactions []*Transaction
-	Uncles       []*Header
+	Transactions  []*Transaction
+	Uncles        []*Header
+	InclusionLists []*SignedInclusionList // FOCIL: inclusion lists (optional)
 }
 
 // Block represents an Ethereum block.
@@ -202,6 +203,9 @@ type Block struct {
 	header       *Header
 	uncles       []*Header
 	transactions Transactions
+
+	// FOCIL: inclusion lists (nil for pre-FOCIL blocks)
+	inclusionLists []*SignedInclusionList
 
 	// caches
 	hash atomic.Pointer[common.Hash]
@@ -232,9 +236,10 @@ type StorageBlock Block
 
 // "external" block encoding. used for eth protocol, etc.
 type extblock struct {
-	Header *Header
-	Txs    []*Transaction
-	Uncles []*Header
+	Header        *Header
+	Txs           []*Transaction
+	Uncles        []*Header
+	InclusionLists []*SignedInclusionList `rlp:"optional"` // FOCIL: inclusion lists (nil for pre-FOCIL blocks)
 }
 
 // [deprecated by eth/63]
@@ -259,6 +264,7 @@ func NewBlock(header *Header, body *Body, receipts []*Receipt, hasher TrieHasher
 		b      = NewBlockWithHeader(header)
 		txs    = body.Transactions
 		uncles = body.Uncles
+		ils    = body.InclusionLists
 	)
 
 	if len(txs) == 0 {
@@ -284,6 +290,12 @@ func NewBlock(header *Header, body *Body, receipts []*Receipt, hasher TrieHasher
 		for i := range uncles {
 			b.uncles[i] = CopyHeader(uncles[i])
 		}
+	}
+
+	// FOCIL: Copy inclusion lists if present
+	if len(ils) > 0 {
+		b.inclusionLists = make([]*SignedInclusionList, len(ils))
+		copy(b.inclusionLists, ils)
 	}
 
 	return b
@@ -328,6 +340,7 @@ func (b *Block) DecodeRLP(s *rlp.Stream) error {
 		return err
 	}
 	b.header, b.uncles, b.transactions = eb.Header, eb.Uncles, eb.Txs
+	b.inclusionLists = eb.InclusionLists
 	b.size.Store(rlp.ListSize(size))
 	return nil
 }
@@ -335,9 +348,10 @@ func (b *Block) DecodeRLP(s *rlp.Stream) error {
 // EncodeRLP serializes a block as RLP.
 func (b *Block) EncodeRLP(w io.Writer) error {
 	return rlp.Encode(w, extblock{
-		Header: b.header,
-		Txs:    b.transactions,
-		Uncles: b.uncles,
+		Header:         b.header,
+		Txs:            b.transactions,
+		Uncles:         b.uncles,
+		InclusionLists: b.inclusionLists,
 	})
 }
 
@@ -354,7 +368,7 @@ func (b *StorageBlock) DecodeRLP(s *rlp.Stream) error {
 // Body returns the non-header content of the block.
 // Note the returned data is not an independent copy.
 func (b *Block) Body() *Body {
-	return &Body{b.transactions, b.uncles}
+	return &Body{b.transactions, b.uncles, b.inclusionLists}
 }
 
 // Accessors for body data. These do not return a copy because the content
@@ -362,6 +376,9 @@ func (b *Block) Body() *Body {
 
 func (b *Block) Uncles() []*Header          { return b.uncles }
 func (b *Block) Transactions() Transactions { return b.transactions }
+
+// FOCIL: InclusionLists returns the block's inclusion lists (nil for pre-FOCIL blocks)
+func (b *Block) InclusionLists() []*SignedInclusionList { return b.inclusionLists }
 
 func (b *Block) Transaction(hash common.Hash) *Transaction {
 	for _, transaction := range b.transactions {
@@ -457,9 +474,10 @@ func (b *Block) WithSeal(header *Header) *Block {
 // provided body.
 func (b *Block) WithBody(body Body) *Block {
 	block := &Block{
-		header:       b.header,
-		transactions: slices.Clone(body.Transactions),
-		uncles:       make([]*Header, len(body.Uncles)),
+		header:         b.header,
+		transactions:   slices.Clone(body.Transactions),
+		uncles:         make([]*Header, len(body.Uncles)),
+		inclusionLists: slices.Clone(body.InclusionLists),
 	}
 	for i := range body.Uncles {
 		block.uncles[i] = CopyHeader(body.Uncles[i])

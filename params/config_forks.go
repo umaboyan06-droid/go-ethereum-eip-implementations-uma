@@ -34,6 +34,16 @@ func (c *ChainConfig) IsTIP2019(num *big.Int) bool {
 	return isForked(c.TIP2019Block, num)
 }
 
+// IsFOCIL returns whether num is at or past the FOCIL (EIP-7805) fork block.
+// This is the activation height for inclusion list processing.
+// FOCIL capability negotiation happens before this fork, but IL processing only starts after.
+func (c *ChainConfig) IsFOCIL(num *big.Int) bool {
+	if c.FOCILBlock == nil {
+		return false
+	}
+	return isForked(c.FOCILBlock, num)
+}
+
 func (c *ChainConfig) IsEIP150(num *big.Int) bool {
 	return isForked(c.EIP150Block, num)
 }

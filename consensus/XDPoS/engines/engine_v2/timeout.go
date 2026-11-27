@@ -119,7 +119,13 @@ func (x *XDPoS_v2) getTCEpochInfo(chain consensus.ChainReader, timeoutRound type
 	}
 
 	epochRound := epochSwitchInfo.EpochSwitchBlockInfo.Round
+	epochNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+	// Use block number for epoch calculation when it's aligned to epoch boundary,
+	// otherwise fall back to round-based calculation
 	tempTCEpoch := x.config.V2.SwitchEpoch + uint64(epochRound)/x.config.Epoch
+	if epochNumber%x.config.Epoch == 0 && epochNumber > x.config.V2.SwitchBlock.Uint64() {
+		tempTCEpoch = x.config.V2.SwitchEpoch + epochNumber/x.config.Epoch
+	}
 
 	epochBlockInfo := &types.BlockInfo{
 		Hash:   epochSwitchInfo.EpochSwitchBlockInfo.Hash,

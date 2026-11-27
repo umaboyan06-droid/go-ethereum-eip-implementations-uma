@@ -9,6 +9,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -258,4 +259,128 @@ func TestVerifyAllSignatures_DropsMalleableKeepsValid(t *testing.T) {
 	assert.Empty(t, dups)
 	assert.Len(t, valid, 1, "valid signature still recovered")
 	assert.Equal(t, []common.Address{addrOf(k1)}, signers)
+}
+
+// TestGetRoundNumber_V2Block verifies v2 extra fields decode correctly
+func TestGetRoundNumber_V2Block(t *testing.T) {
+	switchBlock := big.NewInt(100)
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			V2: &params.V2{
+				SwitchBlock: switchBlock,
+			},
+		},
+	}
+
+	extraFields := &types.ExtraFields_v2{
+		Round: types.Round(42),
+		QuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Hash:   common.HexToHash("0x1234"),
+				Round:  41,
+				Number: big.NewInt(41),
+			},
+			Signatures: []types.Signature{{0x01}},
+			GapNumber:  450,
+		},
+	}
+	encoded, err := extraFields.EncodeToBytes()
+	assert.NoError(t, err)
+
+	header := &types.Header{
+		Number: big.NewInt(101),
+		Extra:  encoded,
+	}
+
+	round, err := x.GetRoundNumber(header)
+	assert.NoError(t, err)
+	assert.Equal(t, types.Round(42), round)
+}
+
+// TestGetRoundNumber_V3Block verifies v3 (FOCIL) extra fields decode correctly
+func TestGetRoundNumber_V3Block(t *testing.T) {
+	switchBlock := big.NewInt(100)
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			V2: &params.V2{
+				SwitchBlock: switchBlock,
+			},
+		},
+	}
+
+	extraFields := &types.ExtraFields_v3{
+		Round: types.Round(42),
+		QuorumCert: &types.QuorumCertWithIL{
+			QuorumCert: types.QuorumCert{
+				ProposedBlockInfo: &types.BlockInfo{
+					Hash:   common.HexToHash("0x1234"),
+					Round:  41,
+					Number: big.NewInt(41),
+				},
+				Signatures: []types.Signature{{0x01}},
+				GapNumber:  450,
+			},
+			ILSummaryHash: common.HexToHash("0xabcd"),
+		},
+	}
+	encoded, err := extraFields.EncodeToBytes()
+	assert.NoError(t, err)
+	assert.Equal(t, byte(3), encoded[0], "version byte should be 3")
+
+	header := &types.Header{
+		Number: big.NewInt(101),
+		Extra:  encoded,
+	}
+
+	round, err := x.GetRoundNumber(header)
+	assert.NoError(t, err)
+	assert.Equal(t, types.Round(42), round)
+}
+
+// TestGetRoundNumber_PreSwitchBlock verifies pre-v2 blocks return round 0
+func TestGetRoundNumber_PreSwitchBlock(t *testing.T) {
+	switchBlock := big.NewInt(100)
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			V2: &params.V2{
+				SwitchBlock: switchBlock,
+			},
+		},
+	}
+
+	header := &types.Header{
+		Number: big.NewInt(100),
+		Extra:  []byte{},
+	}
+
+	round, err := x.GetRoundNumber(header)
+	assert.NoError(t, err)
+	assert.Equal(t, types.Round(0), round)
+}
+
+// TestGetRoundNumber_V3Block_PreservesILSummaryHash verifies v3 decode preserves IL metadata
+func TestGetRoundNumber_V3Block_PreservesILSummaryHash(t *testing.T) {
+	ilSummaryHash := common.HexToHash("0xdeadbeef")
+	extraFields := &types.ExtraFields_v3{
+		Round: types.Round(42),
+		QuorumCert: &types.QuorumCertWithIL{
+			QuorumCert: types.QuorumCert{
+				ProposedBlockInfo: &types.BlockInfo{
+					Hash:   common.HexToHash("0x1234"),
+					Round:  41,
+					Number: big.NewInt(41),
+				},
+				Signatures: []types.Signature{{0x01}},
+				GapNumber:  450,
+			},
+			ILSummaryHash: ilSummaryHash,
+		},
+	}
+	encoded, err := extraFields.EncodeToBytes()
+	assert.NoError(t, err)
+
+	// Decode to verify ILSummaryHash is preserved
+	decoded, err := types.DecodeBytesExtraFields_v3(encoded)
+	assert.NoError(t, err)
+	assert.Equal(t, ilSummaryHash, decoded.QuorumCert.ILSummaryHash, "ILSummaryHash must be preserved in v3 decode")
 }

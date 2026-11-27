@@ -143,6 +143,7 @@ func TestForEachChainConfigForkBlockCoversStandardAndXDCForks(t *testing.T) {
 		"TIPUpgradeRewardBlock",
 		"TIPUpgradePenaltyBlock",
 		"TIPEpochHalvingBlock",
+		"FOCILBlock",
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -190,6 +191,7 @@ func TestForEachChainConfigForkOrderBlockCoversValidationOrder(t *testing.T) {
 		"TIPUpgradeRewardBlock",
 		"TIPUpgradePenaltyBlock",
 		"TIPEpochHalvingBlock",
+		"FOCILBlock",
 	}
 
 	if !reflect.DeepEqual(got, want) {

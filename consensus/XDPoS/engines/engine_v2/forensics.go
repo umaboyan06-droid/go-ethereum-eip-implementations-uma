@@ -368,6 +368,124 @@ func (f *Forensics) DetectEquivocationInVotePool(vote *types.Vote, votePool *uti
 	return
 }
 
+// DetectCrossTypeEquivocation detects when a validator has voted both as Vote and VoteWithIL in the same round.
+// Phase D: Cross-type equivocation forensics.
+func (f *Forensics) DetectCrossTypeEquivocation(chain consensus.ChainReader, engine *XDPoS_v2, vote *types.VoteWithIL) error {
+	// Check if the signer has also voted with a regular Vote in the same round
+	if engine.roundVotes == nil {
+		return nil
+	}
+
+	roundVotes, exists := engine.roundVotes[vote.ProposedBlockInfo.Round]
+	if !exists {
+		return nil
+	}
+
+	signer := vote.GetSigner()
+	signerBlocks, exists := roundVotes[signer]
+	if !exists {
+		return nil
+	}
+
+	// Check if voted for a different block with regular Vote
+	for blockHash := range signerBlocks {
+		if blockHash != vote.ProposedBlockInfo.Hash {
+			// Found cross-type equivocation!
+			log.Warn("[DetectCrossTypeEquivocation] Cross-type equivocation detected",
+				"signer", signer.Hex(),
+				"round", vote.ProposedBlockInfo.Round,
+				"voteWithILBlock", vote.ProposedBlockInfo.Hash.Hex(),
+				"regularVoteBlock", blockHash.Hex())
+
+			// Send forensics proof
+			f.SendCrossTypeEquivocationProof(signer, vote.ProposedBlockInfo.Round, vote.ProposedBlockInfo.Hash, blockHash)
+			return fmt.Errorf("cross-type equivocation detected for signer %s in round %d", signer.Hex(), vote.ProposedBlockInfo.Round)
+		}
+	}
+
+	return nil
+}
+
+// SendCrossTypeEquivocationProof sends a forensics proof for cross-type equivocation.
+func (f *Forensics) SendCrossTypeEquivocationProof(signer common.Address, round types.Round, voteWithILBlock, regularVoteBlock common.Hash) error {
+	content, err := json.Marshal(&types.CrossTypeEquivocationContent{
+		Signer:           signer,
+		Round:            round,
+		VoteWithILBlock:  voteWithILBlock,
+		RegularVoteBlock: regularVoteBlock,
+	})
+	if err != nil {
+		log.Error("[SendCrossTypeEquivocationProof] fail to json stringify forensics content", "err", err)
+		return err
+	}
+
+	forensicsProof := &types.ForensicProof{
+		Id:            generateCrossTypeEquivocationId(signer, round),
+		ForensicsType: "CrossTypeEquivocation",
+		Content:       string(content),
+	}
+
+	log.Info("Forensics proof report generated for cross-type equivocation", "forensicsProof", forensicsProof)
+	go f.forensicsFeed.Send(types.ForensicsEvent{ForensicsProof: forensicsProof})
+	return nil
+}
+
+// generateCrossTypeEquivocationId generates a unique ID for a cross-type equivocation proof.
+func generateCrossTypeEquivocationId(signer common.Address, round types.Round) string {
+	return fmt.Sprintf("%s-%d-%s", signer.Hex(), round, "cross-type")
+}
+
+// DetectVoteWithILEquivocation detects when a validator has sent conflicting VoteWithIL messages in the same round.
+// Phase D: VoteWithIL-to-VoteWithIL equivocation forensics.
+func (f *Forensics) DetectVoteWithILEquivocation(chain consensus.ChainReader, engine *XDPoS_v2, vote1, vote2 *types.VoteWithIL) error {
+	signer := vote1.GetSigner()
+	round := vote1.ProposedBlockInfo.Round
+
+	log.Warn("[DetectVoteWithILEquivocation] VoteWithIL-to-VoteWithIL equivocation detected",
+		"signer", signer.Hex(),
+		"round", round,
+		"firstBlock", vote1.ProposedBlockInfo.Hash.Hex(),
+		"secondBlock", vote2.ProposedBlockInfo.Hash.Hex(),
+		"firstIL", vote1.ILSummaryHash.Hex(),
+		"secondIL", vote2.ILSummaryHash.Hex())
+
+	// Send forensics proof
+	return f.SendVoteWithILEquivocationProof(signer, round, vote1, vote2)
+}
+
+// SendVoteWithILEquivocationProof sends a forensics proof for VoteWithIL-to-VoteWithIL equivocation.
+func (f *Forensics) SendVoteWithILEquivocationProof(signer common.Address, round types.Round, vote1, vote2 *types.VoteWithIL) error {
+	content, err := json.Marshal(&types.VoteWithILEquivocationContent{
+		Signer:               signer,
+		Round:                round,
+		FirstVoteWithILHash:  vote1.ProposedBlockInfo.Hash,
+		SecondVoteWithILHash: vote2.ProposedBlockInfo.Hash,
+		FirstBlockHash:       vote1.ProposedBlockInfo.Hash,
+		SecondBlockHash:      vote2.ProposedBlockInfo.Hash,
+		FirstILSummaryHash:   vote1.ILSummaryHash,
+		SecondILSummaryHash:  vote2.ILSummaryHash,
+	})
+	if err != nil {
+		log.Error("[SendVoteWithILEquivocationProof] fail to json stringify forensics content", "err", err)
+		return err
+	}
+
+	forensicsProof := &types.ForensicProof{
+		Id:            generateVoteWithILEquivocationId(signer, round),
+		ForensicsType: "VoteWithILEquivocation",
+		Content:       string(content),
+	}
+
+	log.Info("Forensics proof report generated for VoteWithIL equivocation", "forensicsProof", forensicsProof)
+	go f.forensicsFeed.Send(types.ForensicsEvent{ForensicsProof: forensicsProof})
+	return nil
+}
+
+// generateVoteWithILEquivocationId generates a unique ID for a VoteWithIL equivocation proof.
+func generateVoteWithILEquivocationId(signer common.Address, round types.Round) string {
+	return fmt.Sprintf("%s-%d-%s", signer.Hex(), round, "vote-with-il-equivocation")
+}
+
 /*
 func (f *Forensics) DetectEquivocationInVotePool(vote *types.Vote, votePool *utils.Pool) {
 	poolKey := vote.PoolKey()

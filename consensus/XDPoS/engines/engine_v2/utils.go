@@ -241,6 +241,38 @@ func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signat
 	return false, signerAddress, nil
 }
 
+// getExtraFieldsWithIL is a FOCIL-aware variant of getExtraFields that preserves QuorumCertWithIL metadata.
+// For v3 (FOCIL) blocks, it returns the full QuorumCertWithIL. For v2 blocks, it returns nil.
+func (x *XDPoS_v2) getExtraFieldsWithIL(header *types.Header) (*types.QuorumCertWithIL, types.Round, []common.Address, error) {
+	var masternodes []common.Address
+
+	// last v1 block
+	if header.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
+		masternodes = decodeMasternodesFromHeaderExtra(header)
+		return nil, types.Round(0), masternodes, nil
+	}
+
+	// v2 block
+	masternodes = x.GetMasternodesFromEpochSwitchHeader(header)
+
+	// Check for v3 (FOCIL) first
+	if len(header.Extra) > 0 && header.Extra[0] == 3 {
+		var decodedExtraFieldV3 types.ExtraFields_v3
+		err := utils.DecodeBytesExtraFields(header.Extra, &decodedExtraFieldV3)
+		if err != nil {
+			log.Error("[getExtraFieldsWithIL] error on decode v3 extra fields", "err", err, "extra", header.Extra)
+			return nil, types.Round(0), masternodes, err
+		}
+		if decodedExtraFieldV3.QuorumCert != nil {
+			return decodedExtraFieldV3.QuorumCert, decodedExtraFieldV3.Round, masternodes, nil
+		}
+		return nil, decodedExtraFieldV3.Round, masternodes, utils.ErrInvalidQuorumCert
+	}
+
+	// v2 block: no QuorumCertWithIL
+	return nil, types.Round(0), masternodes, nil
+}
+
 func (x *XDPoS_v2) getExtraFields(header *types.Header) (*types.QuorumCert, types.Round, []common.Address, error) {
 	var masternodes []common.Address
 
@@ -252,6 +284,22 @@ func (x *XDPoS_v2) getExtraFields(header *types.Header) (*types.QuorumCert, type
 
 	// v2 block
 	masternodes = x.GetMasternodesFromEpochSwitchHeader(header)
+
+	// Check for v3 (FOCIL) first
+	if len(header.Extra) > 0 && header.Extra[0] == 3 {
+		var decodedExtraFieldV3 types.ExtraFields_v3
+		err := utils.DecodeBytesExtraFields(header.Extra, &decodedExtraFieldV3)
+		if err != nil {
+			log.Error("[getExtraFields] error on decode v3 extra fields", "err", err, "extra", header.Extra)
+			return nil, types.Round(0), masternodes, err
+		}
+		if decodedExtraFieldV3.QuorumCert != nil {
+			return &decodedExtraFieldV3.QuorumCert.QuorumCert, decodedExtraFieldV3.Round, masternodes, nil
+		}
+		return nil, decodedExtraFieldV3.Round, masternodes, utils.ErrInvalidQuorumCert
+	}
+
+	// Fall back to v2
 	var decodedExtraField types.ExtraFields_v2
 	err := utils.DecodeBytesExtraFields(header.Extra, &decodedExtraField)
 	if err != nil {
@@ -265,14 +313,24 @@ func (x *XDPoS_v2) GetRoundNumber(header *types.Header) (types.Round, error) {
 	// If not v2 yet, return 0
 	if header.Number.Cmp(x.config.V2.SwitchBlock) <= 0 {
 		return types.Round(0), nil
-	} else {
-		var decodedExtraField types.ExtraFields_v2
-		err := utils.DecodeBytesExtraFields(header.Extra, &decodedExtraField)
+	}
+	// v3 (FOCIL) block: decode into ExtraFields_v3 to preserve ILSummaryHash
+	if len(header.Extra) > 0 && header.Extra[0] == 3 {
+		var decodedExtraFieldV3 types.ExtraFields_v3
+		err := utils.DecodeBytesExtraFields(header.Extra, &decodedExtraFieldV3)
 		if err != nil {
+			log.Error("[GetRoundNumber] error on decode v3 extra fields", "err", err, "extra", header.Extra)
 			return types.Round(0), err
 		}
-		return decodedExtraField.Round, nil
+		return decodedExtraFieldV3.Round, nil
 	}
+	// v2 block
+	var decodedExtraField types.ExtraFields_v2
+	err := utils.DecodeBytesExtraFields(header.Extra, &decodedExtraField)
+	if err != nil {
+		return types.Round(0), err
+	}
+	return decodedExtraField.Round, nil
 }
 
 func (x *XDPoS_v2) GetSignersFromSnapshot(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {

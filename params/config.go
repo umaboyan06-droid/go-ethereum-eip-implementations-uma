@@ -101,6 +101,9 @@ type ChainConfig struct {
 	TIPUpgradePenaltyBlock      *big.Int `json:"tipUpgradePenaltyBlock,omitempty"`
 	TIPEpochHalvingBlock        *big.Int `json:"tipEpochHalvingBlock,omitempty"`
 
+	// FOCIL (EIP-7805) fork block for inclusion list processing
+	FOCILBlock *big.Int `json:"focilBlock,omitempty"`
+
 	TRC21IssuerSMC         common.Address `json:"trc21IssuerSMC,omitempty"`
 	XDCXListingSMC         common.Address `json:"xdcxListingSMC,omitempty"`
 	RelayerRegistrationSMC common.Address `json:"relayerRegistrationSMC,omitempty"`

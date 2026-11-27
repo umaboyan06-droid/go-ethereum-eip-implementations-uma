@@ -125,6 +125,15 @@ func (x *XDPoS_v2) isEpochSwitchAtRound(round types.Round, parentHeader *types.H
 		return true, epochNum, nil
 	}
 
+	// For V2 blocks, check if the CHILD block (parent+1) is at an epoch boundary
+	// This handles the case where round doesn't align with epoch boundary due to timeouts
+	childNumber := parentHeader.Number.Uint64() + 1
+	if childNumber > x.config.V2.SwitchBlock.Uint64() && childNumber%x.config.Epoch == 0 {
+		// Recalculate epochNum based on block number for consistency
+		epochNum = x.config.V2.SwitchEpoch + childNumber/x.config.Epoch
+		return true, epochNum, nil
+	}
+
 	_, parentRound, _, err := x.getExtraFields(parentHeader)
 	if err != nil {
 		log.Error("[IsEpochSwitch] decode header error", "err", err, "header", parentHeader, "extra", common.Bytes2Hex(parentHeader.Extra))
@@ -170,6 +179,12 @@ func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
 	// if parent is last v1 block and this is first v2 block, this is treated as epoch switch
 	if quorumCert.ProposedBlockInfo.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
 		log.Info("[IsEpochSwitch] true, parent equals V2.SwitchBlock", "round", round, "number", header.Number.Uint64(), "hash", header.Hash())
+		return true, epochNum, nil
+	}
+	// For V2 blocks, also check block number alignment: blockNumber % Epoch == 0 means epoch switch
+	// This handles the case where round doesn't align with epoch boundary due to timeouts
+	if header.Number.Uint64() > x.config.V2.SwitchBlock.Uint64() && header.Number.Uint64()%x.config.Epoch == 0 {
+		log.Info("[IsEpochSwitch] true, block number aligned to epoch boundary", "round", round, "number", header.Number.Uint64(), "epochNum", epochNum, "hash", header.Hash())
 		return true, epochNum, nil
 	}
 	log.Trace("[IsEpochSwitch]", "is", parentRound < epochStartRound, "parentRound", parentRound, "round", round, "number", header.Number.Uint64(), "epochNum", epochNum, "hash", header.Hash().Hex())

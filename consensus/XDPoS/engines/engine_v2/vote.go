@@ -60,6 +60,83 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	return nil
 }
 
+// sendVoteWithIL creates and broadcasts a VoteWithIL message for FOCIL-active rounds.
+// This follows the same pattern as sendVote but includes an IL summary hash.
+// The IL aggregation is performed BEFORE acquiring x.lock because AggregateILsForRound
+// internally acquires x.lock.RLock, which would deadlock if called while holding x.lock.
+//
+// NOTE: This function is NOT currently called from ProposedBlockHandler because that
+// function holds x.lock. A separate code path or restructuring would be needed to
+// invoke this from block proposal handling. See Phase 1B for activation logic.
+//
+// Assumption: The caller must NOT hold x.lock when calling this function.
+func (x *XDPoS_v2) sendVoteWithIL(chainReader consensus.ChainReader, blockInfo *types.BlockInfo) error {
+	// Step 1: Get the block header to find parent hash
+	header := chainReader.GetHeaderByHash(blockInfo.Hash)
+	if header == nil {
+		return fmt.Errorf("[sendVoteWithIL] block not found: %s", blockInfo.Hash.Hex())
+	}
+	parentHash := header.ParentHash
+
+	// Step 2: Get epoch switch info and compute gap number
+	epochSwitchInfo, err := x.getEpochSwitchInfo(chainReader, nil, blockInfo.Hash)
+	if err != nil {
+		log.Error("[sendVoteWithIL] getEpochSwitchInfo error", "BlockInfoHash", blockInfo.Hash, "Error", err)
+		return err
+	}
+	epochSwitchNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+	gapNumber := epochSwitchNumber - epochSwitchNumber%x.config.Epoch
+	if gapNumber > x.config.Gap {
+		gapNumber -= x.config.Gap
+	} else {
+		gapNumber = 0
+	}
+
+	// Step 3: Aggregate ILs for this round (acquires RLock internally, must be called BEFORE x.lock)
+	ilSummaryHash, _, err := x.AggregateILsForRound(chainReader, blockInfo.Round, parentHash)
+	if err != nil {
+		log.Error("[sendVoteWithIL] AggregateILsForRound error", "BlockInfoHash", blockInfo.Hash, "Error", err)
+		return err
+	}
+
+	// Step 4: Sign VoteWithILSigHash
+	signedHash, err := x.signSignature(types.VoteWithILSigHash(&types.VoteWithILForSign{
+		ProposedBlockInfo: blockInfo,
+		GapNumber:         gapNumber,
+		ILSummaryHash:     ilSummaryHash,
+	}))
+	if err != nil {
+		log.Error("[sendVoteWithIL] signSignature error", "BlockInfoHash", blockInfo.Hash, "Error", err)
+		return err
+	}
+
+	// Step 5: Construct VoteWithIL
+	voteMsg := &types.VoteWithIL{
+		Vote: types.Vote{
+			ProposedBlockInfo: blockInfo,
+			Signature:         signedHash,
+			GapNumber:         gapNumber,
+		},
+		ILSummaryHash: ilSummaryHash,
+	}
+
+	// Step 6: Set signer (local signature is valid by construction)
+	voteMsg.SetSigner(x.signer)
+
+	// Step 7: Process locally first (matches sendVote pattern)
+	// Use VoteWithILHandler (public) which acquires x.lock
+	err = x.VoteWithILHandler(chainReader, voteMsg)
+	if err != nil {
+		log.Error("[sendVoteWithIL] VoteWithILHandler error", "BlockInfoHash", blockInfo.Hash, "Error", err)
+		return err
+	}
+
+	// Step 8: Broadcast after successful local processing
+	x.broadcastToBftChannel(voteMsg)
+
+	return nil
+}
+
 func (x *XDPoS_v2) voteHandler(chain consensus.ChainReader, voteMsg *types.Vote) error {
 	// checkRoundNumber
 	if (voteMsg.ProposedBlockInfo.Round != x.currentRound) && (voteMsg.ProposedBlockInfo.Round != x.currentRound+1) {

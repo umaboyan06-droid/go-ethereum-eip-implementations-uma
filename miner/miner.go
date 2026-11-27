@@ -72,10 +72,11 @@ type Miner struct {
 
 	worker *worker
 
-	coinbase common.Address
-	mining   int32
-	eth      Backend
-	engine   consensus.Engine
+	coinbase    common.Address
+	mining      int32
+	eth         Backend
+	engine      consensus.Engine
+	chainConfig *params.ChainConfig
 
 	canStart    int32 // can start indicates whether we can start the mining operation
 	shouldStart int32 // should start indicates whether we should start after sync
@@ -83,11 +84,12 @@ type Miner struct {
 
 func New(eth Backend, config *Config, chainConfig *params.ChainConfig, mux *event.TypeMux, engine consensus.Engine, announceTxs bool) *Miner {
 	miner := &Miner{
-		eth:      eth,
-		mux:      mux,
-		engine:   engine,
-		worker:   newWorker(config, chainConfig, engine, eth, mux, announceTxs),
-		canStart: 1,
+		eth:         eth,
+		mux:         mux,
+		engine:      engine,
+		chainConfig: chainConfig,
+		worker:      newWorker(config, chainConfig, engine, eth, mux, announceTxs),
+		canStart:    1,
 	}
 	miner.Register(NewCpuAgent(eth.BlockChain(), engine))
 	go miner.update()
@@ -104,6 +106,10 @@ func (m *Miner) update() {
 	for ev := range events.Chan() {
 		switch ev.Data.(type) {
 		case downloader.StartEvent:
+			if m.chainConfig != nil && m.chainConfig.XDPoS != nil && m.chainConfig.XDPoS.V2 != nil && m.chainConfig.XDPoS.V2.SwitchBlock != nil && m.eth.BlockChain().CurrentBlock().Number.Uint64() < m.chainConfig.XDPoS.V2.SwitchBlock.Uint64() {
+				log.Info("Pre-V2 sync: keeping miner available")
+				continue
+			}
 			atomic.StoreInt32(&m.canStart, 0)
 			if m.Mining() {
 				m.Stop()
@@ -127,8 +133,13 @@ func (m *Miner) Start(coinbase common.Address) {
 	m.SetEtherbase(coinbase)
 
 	if atomic.LoadInt32(&m.canStart) == 0 {
-		log.Info("Network syncing, will start miner afterwards")
-		return
+		if m.chainConfig != nil && m.chainConfig.XDPoS != nil && m.chainConfig.XDPoS.V2 != nil && m.chainConfig.XDPoS.V2.SwitchBlock != nil && m.eth.BlockChain().CurrentBlock().Number.Uint64() < m.chainConfig.XDPoS.V2.SwitchBlock.Uint64() {
+			atomic.StoreInt32(&m.canStart, 1)
+			log.Info("Pre-V2 sync: allowing miner to start")
+		} else {
+			log.Info("Network syncing, will start miner afterwards")
+			return
+		}
 	}
 	atomic.StoreInt32(&m.mining, 1)
 

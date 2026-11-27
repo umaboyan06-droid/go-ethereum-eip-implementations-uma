@@ -15,6 +15,8 @@ const maxBlockDist = 7 // Maximum allowed backward distance from the chain head,
 type broadcastVoteFn func(*types.Vote)
 type broadcastTimeoutFn func(*types.Timeout)
 type broadcastSyncInfoFn func(*types.SyncInfo)
+type broadcastInclusionListFn func(*types.SignedInclusionList)
+type broadcastVoteWithILFn func(*types.VoteWithIL)
 
 // chainHeightFn is a callback type to retrieve the current chain height.
 type chainHeightFn func() uint64
@@ -39,12 +41,20 @@ type ConsensusFns struct {
 
 	verifySyncInfo  func(consensus.ChainReader, *types.SyncInfo) (bool, error)
 	syncInfoHandler func(consensus.ChainReader, *types.SyncInfo) error
+
+	verifyInclusionList  func(consensus.ChainReader, *types.SignedInclusionList) (bool, error)
+	inclusionListHandler func(consensus.ChainReader, *types.SignedInclusionList) error
+
+	verifyVoteWithIL  func(consensus.ChainReader, *types.VoteWithIL) (bool, error)
+	voteWithILHandler func(consensus.ChainReader, *types.VoteWithIL) error
 }
 
 type BroadcastFns struct {
-	Vote     broadcastVoteFn
-	Timeout  broadcastTimeoutFn
-	SyncInfo broadcastSyncInfoFn
+	Vote           broadcastVoteFn
+	Timeout        broadcastTimeoutFn
+	SyncInfo       broadcastSyncInfoFn
+	InclusionList  broadcastInclusionListFn
+	VoteWithIL     broadcastVoteWithILFn
 }
 
 func New(broadcasts BroadcastFns, blockChainReader *core.BlockChain, chainHeight chainHeightFn) *Bfter {
@@ -74,6 +84,11 @@ func (b *Bfter) SetConsensusFuns(engine consensus.Engine) {
 		voteHandler:     e.EngineV2.VoteHandler,
 		timeoutHandler:  e.EngineV2.TimeoutHandler,
 		syncInfoHandler: e.EngineV2.SyncInfoHandler,
+
+		verifyInclusionList:  e.EngineV2.VerifyInclusionListMessage,
+		inclusionListHandler: e.EngineV2.InclusionListHandler,
+		verifyVoteWithIL:     e.EngineV2.VerifyVoteWithILMessage,
+		voteWithILHandler:    e.EngineV2.VoteWithILHandler,
 	}
 }
 
@@ -180,6 +195,66 @@ func (b *Bfter) SyncInfo(peer string, syncInfo *types.SyncInfo) error {
 	return nil
 }
 
+// InclusionList handles an incoming SignedInclusionList message from a peer.
+// The message is verified, forwarded to the broadcast channel for propagation,
+// and then passed to the engine for inclusion-list processing.
+func (b *Bfter) InclusionList(peer string, il *types.SignedInclusionList) error {
+	if il == nil {
+		log.Warn("[InclusionList] Received nil inclusion list", "peer", peer)
+		return nil
+	}
+	log.Debug("[InclusionList] Received inclusion list", "peer", peer, "hash", il.Hash().Hex(), "round", il.Message.Round, "masternode", il.Message.Masternode.Hex())
+
+	verified, err := b.consensus.verifyInclusionList(b.blockChainReader, il)
+	if err != nil {
+		log.Error("[InclusionList] Verify inclusion list", "error", err)
+		return err
+	}
+
+	if verified {
+		b.broadcastCh <- il
+		err = b.consensus.inclusionListHandler(b.blockChainReader, il)
+		if err != nil {
+			log.Error("[InclusionList] Handle inclusion list", "error", err)
+			return err
+		}
+	}
+	return nil
+}
+
+// VoteWithIL handles an incoming VoteWithIL message from a peer.
+// The message is verified, forwarded to the broadcast channel for propagation,
+// and then passed to the engine for vote-with-IL processing.
+func (b *Bfter) VoteWithIL(peer string, vote *types.VoteWithIL) error {
+	if vote == nil || vote.ProposedBlockInfo == nil {
+		log.Warn("[VoteWithIL] Received nil VoteWithIL", "peer", peer)
+		return nil
+	}
+	log.Debug("[VoteWithIL] Received VoteWithIL", "peer", peer, "hash", vote.Hash().Hex(), "round", vote.ProposedBlockInfo.Round, "ilSummaryHash", vote.ILSummaryHash.Hex())
+
+	voteBlockNum := vote.ProposedBlockInfo.Number.Int64()
+	if dist := voteBlockNum - int64(b.chainHeight()); dist < -maxBlockDist || dist > maxBlockDist {
+		log.Debug("[VoteWithIL] Discarded propagated vote, too far away", "peer", peer, "number", voteBlockNum, "hash", vote.ProposedBlockInfo.Hash, "distance", dist)
+		return nil
+	}
+
+	verified, err := b.consensus.verifyVoteWithIL(b.blockChainReader, vote)
+	if err != nil {
+		log.Error("[VoteWithIL] Verify BFT VoteWithIL", "error", err)
+		return err
+	}
+
+	if verified {
+		b.broadcastCh <- vote
+		err = b.consensus.voteWithILHandler(b.blockChainReader, vote)
+		if err != nil {
+			log.Error("[VoteWithIL] Handle BFT VoteWithIL", "error", err)
+			return err
+		}
+	}
+	return nil
+}
+
 // Start Bft receiver
 func (b *Bfter) Start() {
 	go b.loop()
@@ -202,6 +277,10 @@ func (b *Bfter) loop() {
 				go b.broadcast.Timeout(v)
 			case *types.SyncInfo:
 				go b.broadcast.SyncInfo(v)
+			case *types.SignedInclusionList:
+				go b.broadcast.InclusionList(v)
+			case *types.VoteWithIL:
+				go b.broadcast.VoteWithIL(v)
 			default:
 				log.Error("Unknown message type received", "value", v)
 			}

@@ -108,9 +108,11 @@ type ProtocolManager struct {
 	knowLendingTxs *lru.Cache[common.Hash, struct{}]
 
 	// V2 messages
-	knownVotes     *lru.Cache[common.Hash, struct{}]
-	knownSyncInfos *lru.Cache[common.Hash, struct{}]
-	knownTimeouts  *lru.Cache[common.Hash, struct{}]
+	knownVotes       *lru.Cache[common.Hash, struct{}]
+	knownSyncInfos   *lru.Cache[common.Hash, struct{}]
+	knownTimeouts    *lru.Cache[common.Hash, struct{}]
+	knownILs         *lru.Cache[common.Hash, struct{}]
+	knownVoteWithILs *lru.Cache[common.Hash, struct{}]
 }
 
 // NewProtocolManagerEx add order pool to protocol
@@ -142,9 +144,11 @@ func NewProtocolManager(config *params.ChainConfig, mode downloader.SyncMode, ne
 		knownTxs:       lru.NewCache[common.Hash, struct{}](maxKnownTxs),
 		knowOrderTxs:   lru.NewCache[common.Hash, struct{}](maxKnownOrderTxs),
 		knowLendingTxs: lru.NewCache[common.Hash, struct{}](maxKnownLendingTxs),
-		knownVotes:     lru.NewCache[common.Hash, struct{}](maxKnownVote),
-		knownSyncInfos: lru.NewCache[common.Hash, struct{}](maxKnownSyncInfo),
-		knownTimeouts:  lru.NewCache[common.Hash, struct{}](maxKnownTimeout),
+		knownVotes:       lru.NewCache[common.Hash, struct{}](maxKnownVote),
+		knownSyncInfos:   lru.NewCache[common.Hash, struct{}](maxKnownSyncInfo),
+		knownTimeouts:    lru.NewCache[common.Hash, struct{}](maxKnownTimeout),
+		knownILs:         lru.NewCache[common.Hash, struct{}](maxKnownInclusionLists),
+		knownVoteWithILs: lru.NewCache[common.Hash, struct{}](maxKnownVoteWithILs),
 		orderpool:      nil,
 		lendingpool:    nil,
 		orderTxSub:     nil,
@@ -240,9 +244,11 @@ func NewProtocolManager(config *params.ChainConfig, mode downloader.SyncMode, ne
 	manager.fetcher = fetcher.New(blockchain.GetBlockByHash, validator, handleProposedBlock, manager.BroadcastBlock, heighter, inserter, prepare, manager.removePeer)
 	//Define bft function
 	broadcasts := bft.BroadcastFns{
-		Vote:     manager.BroadcastVote,
-		Timeout:  manager.BroadcastTimeout,
-		SyncInfo: manager.BroadcastSyncInfo,
+		Vote:           manager.BroadcastVote,
+		Timeout:        manager.BroadcastTimeout,
+		SyncInfo:       manager.BroadcastSyncInfo,
+		InclusionList:  manager.BroadcastInclusionList,
+		VoteWithIL:     manager.BroadcastVoteWithIL,
 	}
 	manager.bft = bft.New(broadcasts, blockchain, heighter)
 	if blockchain.Config().XDPoS != nil {
@@ -356,7 +362,13 @@ func (pm *ProtocolManager) handle(p *peer) error {
 		number  = head.Number.Uint64()
 		td      = pm.blockchain.GetTd(hash, number)
 	)
-	if err := p.Handshake(pm.networkId, td, hash, genesis.Hash()); err != nil {
+	// Determine our capabilities based on whether FOCIL is enabled at this height
+	var ourCapabilities uint32
+	if pm.chainconfig.IsFOCIL(head.Number) {
+		ourCapabilities |= CapabilityFOCIL
+	}
+
+	if err := p.Handshake(pm.networkId, td, hash, genesis.Hash(), ourCapabilities); err != nil {
 		p.Log().Debug("Ethereum handshake failed", "err", err)
 		return err
 	}
@@ -594,20 +606,22 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
 		}
 		// Deliver them all to the downloader for queuing
-		trasactions := make([][]*types.Transaction, len(request))
+		transactions := make([][]*types.Transaction, len(request))
 		uncles := make([][]*types.Header, len(request))
+		inclusionLists := make([][]*types.SignedInclusionList, len(request))
 
 		for i, body := range request {
-			trasactions[i] = body.Transactions
+			transactions[i] = body.Transactions
 			uncles[i] = body.Uncles
+			inclusionLists[i] = body.InclusionLists
 		}
 		// Filter out any explicitly requested bodies, deliver the rest to the downloader
-		filter := len(trasactions) > 0 || len(uncles) > 0
+		filter := len(transactions) > 0 || len(uncles) > 0
 		if filter {
-			trasactions, uncles = pm.fetcher.FilterBodies(p.id, trasactions, uncles, time.Now())
+			transactions, uncles = pm.fetcher.FilterBodies(p.id, transactions, uncles, time.Now())
 		}
-		if len(trasactions) > 0 || len(uncles) > 0 || !filter {
-			err := pm.downloader.DeliverBodies(p.id, trasactions, uncles)
+		if len(transactions) > 0 || len(uncles) > 0 || !filter {
+			err := pm.downloader.DeliverBodies(p.id, transactions, uncles, inclusionLists)
 			if err != nil {
 				log.Debug("Failed to deliver bodies", "err", err)
 			}
@@ -892,6 +906,52 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		}
 
 	default:
+		// Check for FOCIL messages (xdpos3 only)
+		if (msg.Code == InclusionListMsg || msg.Code == VoteWithILMsg) && p.version == xdpos3 {
+			// Only process if peer supports FOCIL (xdpos3) and fork is active
+			if !p.SupportsFOCIL() {
+				log.Debug("Received FOCIL message from non-FOCIL peer, ignoring", "peer", p.id, "code", msg.Code)
+				return nil
+			}
+			if !pm.chainconfig.IsFOCIL(pm.blockchain.CurrentHeader().Number) {
+				log.Debug("Received FOCIL message before fork activation, ignoring", "peer", p.id, "code", msg.Code)
+				return nil
+			}
+
+			switch msg.Code {
+			case InclusionListMsg:
+				var il types.SignedInclusionList
+				if err := msg.Decode(&il); err != nil {
+					log.Debug("Failed to decode inclusion list", "peer", p.id, "err", err)
+					return errResp(ErrDecode, "inclusion list %v: %v", msg.Code, err)
+				}
+				p.MarkInclusionList(il.Hash())
+
+				if pm.knownILs.Contains(il.Hash()) {
+					log.Trace("Discarded InclusionList, known IL", "hash", il.Hash())
+				} else {
+					pm.knownILs.Add(il.Hash(), struct{}{})
+					go pm.bft.InclusionList(p.id, &il)
+				}
+
+			case VoteWithILMsg:
+				var vote types.VoteWithIL
+				if err := msg.Decode(&vote); err != nil {
+					log.Debug("Failed to decode VoteWithIL", "peer", p.id, "err", err)
+					return errResp(ErrDecode, "vote with IL %v: %v", msg.Code, err)
+				}
+				p.MarkVoteWithIL(vote.Hash())
+
+				if pm.knownVoteWithILs.Contains(vote.Hash()) {
+					log.Trace("Discarded VoteWithIL, known VoteWithIL", "hash", vote.Hash())
+				} else {
+					pm.knownVoteWithILs.Add(vote.Hash(), struct{}{})
+					go pm.bft.VoteWithIL(p.id, &vote)
+				}
+			}
+			return nil
+		}
+
 		return errResp(ErrInvalidMsgCode, "%v", msg.Code)
 	}
 	return nil
@@ -996,6 +1056,40 @@ func (pm *ProtocolManager) BroadcastSyncInfo(syncInfo *types.SyncInfo) {
 			}
 		}
 		log.Trace("Propagated SyncInfo", "hash", hash, "recipients", len(peers))
+	}
+}
+
+// BroadcastInclusionList will propagate a SignedInclusionList to all FOCIL-capable
+// peers which are not known to already have it.
+func (pm *ProtocolManager) BroadcastInclusionList(il *types.SignedInclusionList) {
+	hash := il.Hash()
+	peers := pm.peers.PeersWithoutInclusionList(hash)
+	if len(peers) > 0 {
+		for _, peer := range peers {
+			err := peer.SendInclusionList(il)
+			if err != nil {
+				log.Debug("[BroadcastInclusionList] Fail to broadcast inclusion list, remove peer", "peerId", peer.id, "version", peer.version, "err", err)
+				pm.removePeer(peer.id)
+			}
+		}
+		log.Trace("Propagated InclusionList", "hash", hash, "recipients", len(peers))
+	}
+}
+
+// BroadcastVoteWithIL will propagate a VoteWithIL to all FOCIL-capable peers which
+// are not known to already have it.
+func (pm *ProtocolManager) BroadcastVoteWithIL(vote *types.VoteWithIL) {
+	hash := vote.Hash()
+	peers := pm.peers.PeersWithoutVoteWithIL(hash)
+	if len(peers) > 0 {
+		for _, peer := range peers {
+			err := peer.SendVoteWithIL(vote)
+			if err != nil {
+				log.Debug("[BroadcastVoteWithIL] Fail to broadcast VoteWithIL, remove peer", "peerId", peer.id, "version", peer.version, "err", err)
+				pm.removePeer(peer.id)
+			}
+		}
+		log.Trace("Propagated VoteWithIL", "hash", hash, "recipients", len(peers))
 	}
 }
 

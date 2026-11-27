@@ -34,16 +34,17 @@ const (
 	eth62  = 62
 	eth63  = 63
 	xdpos2 = 100
+	xdpos3 = 101 // FOCIL-enabled protocol version
 )
 
 // Official short name of the protocol used during capability negotiation.
 var ProtocolName = "eth"
 
 // Supported versions of the eth protocol (first is primary).
-var ProtocolVersions = []uint{xdpos2, eth63, eth62}
+var ProtocolVersions = []uint{xdpos3, xdpos2, eth63, eth62}
 
 // Number of implemented message corresponding to different protocol versions.
-var ProtocolLengths = []uint64{227, 17, 8}
+var ProtocolLengths = []uint64{229, 227, 17, 8}
 
 const ProtocolMaxMsgSize = 10 * 1024 * 1024 // Maximum cap on the size of a protocol message
 
@@ -70,6 +71,11 @@ const (
 	VoteMsg     = 0xe0
 	TimeoutMsg  = 0xe1
 	SyncInfoMsg = 0xe2
+
+	// Protocol messages belonging to FOCIL (EIP-7805) - xdpos3 only
+	// These codes are only valid when both peers negotiate xdpos3 protocol version
+	InclusionListMsg = 0xe3
+	VoteWithILMsg    = 0xe4
 )
 
 type errCode int
@@ -143,7 +149,16 @@ type lendingPool interface {
 	SubscribeTxPreEvent(chan<- core.LendingTxPreEvent) event.Subscription
 }
 
+// Capability bits for peer feature negotiation
+const (
+	// CapabilityFOCIL indicates support for FOCIL (EIP-7805) inclusion lists
+	CapabilityFOCIL uint32 = 1 << 0
+)
+
 // statusData is the network packet for the status message.
+// This struct MUST remain 5 fields for backward compatibility with legacy clients.
+// FOCIL capability is negotiated through protocol version (xdpos3=101), not through
+// an additional field in this struct.
 type statusData struct {
 	ProtocolVersion uint32
 	NetworkId       uint64
@@ -210,8 +225,9 @@ type newBlockData struct {
 
 // blockBody represents the data content of a single block.
 type blockBody struct {
-	Transactions []*types.Transaction // Transactions contained within a block
-	Uncles       []*types.Header      // Uncles contained within a block
+	Transactions   []*types.Transaction        // Transactions contained within a block
+	Uncles         []*types.Header             // Uncles contained within a block
+	InclusionLists []*types.SignedInclusionList `rlp:"optional"` // FOCIL: Inclusion lists (nil for pre-FOCIL blocks)
 }
 
 // blockBodiesData is the network packet for block content distribution.

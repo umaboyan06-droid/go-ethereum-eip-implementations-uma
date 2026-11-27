@@ -82,9 +82,16 @@ func DecodeBytesExtraFields(b []byte, val interface{}) error {
 	}
 
 	switch b[0] {
-	case 2:
+	case 2, 3:
 		return rlp.DecodeBytes(b[1:], val)
 	default:
+		// Compatibility: some stored V2 headers may contain the RLP list
+		// directly, without the leading consensus-version byte.
+		// Only accept this path for an RLP list prefix; otherwise preserve
+		// the existing unsupported-version error.
+		if b[0] >= 0xc0 {
+			return rlp.DecodeBytes(b, val)
+		}
 		return fmt.Errorf("consensus version %d is not defined, or this block is v1 block", b[0])
 	}
 }

@@ -129,12 +129,11 @@ var generatedChainConfigBuiltInBackfillForkBlockFields = []chainConfigBigIntFiel
 		bind:           func(c *ChainConfig) **big.Int { return &c.TIP2019Block },
 	},
 	{
-		name:           "TIPSigningBlock",
-		jsonKey:        "tipSigningBlock",
-		customMigrated: true,
-		xdcSpecific:    true,
-		get:            func(c *ChainConfig) *big.Int { return c.TIPSigningBlock },
-		bind:           func(c *ChainConfig) **big.Int { return &c.TIPSigningBlock },
+		name:        "TIPSigningBlock",
+		jsonKey:     "tipSigningBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.TIPSigningBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.TIPSigningBlock },
 	},
 	{
 		name:           "TIPRandomizeBlock",
@@ -249,6 +248,13 @@ var generatedChainConfigBuiltInBackfillForkBlockFields = []chainConfigBigIntFiel
 		xdcSpecific: true,
 		get:         func(c *ChainConfig) *big.Int { return c.TIPEpochHalvingBlock },
 		bind:        func(c *ChainConfig) **big.Int { return &c.TIPEpochHalvingBlock },
+	},
+	{
+		name:        "FOCILBlock",
+		jsonKey:     "focilBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.FOCILBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.FOCILBlock },
 	},
 }
 
@@ -386,6 +392,10 @@ var generatedChainConfigForkOrderFieldDefs = []struct {
 	},
 	{
 		name:     "TIPEpochHalvingBlock",
+		optional: alwaysOptionalChainConfigForkOrderField,
+	},
+	{
+		name:     "FOCILBlock",
 		optional: alwaysOptionalChainConfigForkOrderField,
 	},
 }

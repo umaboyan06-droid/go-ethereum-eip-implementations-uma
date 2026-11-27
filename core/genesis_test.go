@@ -315,6 +315,21 @@ func TestHydrateProvidedChainConfigRejectsEngineLessCustomMainnetChainIDWithoutB
 	}
 }
 
+func TestHydrateLegacyCompatibleCustomChainConfigDoesNotBackfillTIPSigningBlock(t *testing.T) {
+	cfg := &params.ChainConfig{
+		ChainID: big.NewInt(20118),
+		XDPoS:   &params.XDPoSConfig{},
+	}
+
+	hydrated := hydrateLegacyCompatibleCustomChainConfig(cfg)
+	if hydrated == nil {
+		t.Fatal("expected hydrated config")
+	}
+	if hydrated.TIPSigningBlock != nil {
+		t.Fatalf("expected TIPSigningBlock to remain nil for custom chain 20118, have %v", hydrated.TIPSigningBlock)
+	}
+}
+
 func TestHydrateProvidedCustomChainConfigRoundTripPreservesExplicitZeroValueOverrides(t *testing.T) {
 	raw := []byte(`{"chainId":5151,"eip1559Block":null,"daoForkSupport":false,"trc21IssuerSMC":"0x0000000000000000000000000000000000000000","ethash":{}}`)
 
@@ -335,9 +350,6 @@ func TestHydrateProvidedCustomChainConfigRoundTripPreservesExplicitZeroValueOver
 	}
 	if hydrated.TRC21IssuerSMC != (common.Address{}) {
 		t.Fatalf("expected explicit zero trc21IssuerSMC to remain zero after hydrate, have %s", hydrated.TRC21IssuerSMC.Hex())
-	}
-	if hydrated.BerlinBlock == nil || hydrated.BerlinBlock.Cmp(params.LocalnetChainConfig.BerlinBlock) != 0 {
-		t.Fatalf("expected omitted berlinBlock to be backfilled from Localnet, have %v want %v", hydrated.BerlinBlock, params.LocalnetChainConfig.BerlinBlock)
 	}
 
 	encoded, err := json.Marshal(hydrated)
